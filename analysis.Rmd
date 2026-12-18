@@ -1,0 +1,367 @@
+---
+title: "Bad Cap Incident: Topic Analysis"
+output: html_document
+---
+
+Topic analysis of the comments under the [ZDF heute post](https://www.instagram.com/p/DgXpTi-m4s4) about the Bad Cap incident.
+
+- **Input:** `comments.csv` from `scraper.py`, with the columns `name`, `comment`, `likes`, `created_at` and `reply_to`.
+- **Output:** this report, ending with a list of every comment and its dominant topic.
+
+Run `install.packages(c("stm", "udpipe", "wesanderson"))` once before knitting. The first run also downloads the German udpipe language model (about 20 MB) into this folder.
+
+```{r setup, message = FALSE}
+library(stm)
+library(udpipe)
+library(wesanderson)
+# stm uses random initialisation in places, so fix the seed for reproducible results
+set.seed(2026)
+# save every plot as figures/<chunk-name>-1.png, used by the Readme
+knitr::opts_chunk$set(fig.path = "figures/", dev = "png", dpi = 150)
+```
+
+## 1. Load data
+
+Read the scraped comments and remove every word that starts with `@`. Those are mentions of other users, which are names rather than content and would otherwise become their own "topic words". Then drop comments that are empty, for example ones that only tagged a friend.
+
+`type` marks whether a comment is a reply to another comment. About two thirds of the comments are replies, and they read differently: shorter, and part of a conversation. Instead of mixing them in blindly, `type` goes into the model as a covariate (step 5).
+
+```{r load}
+comments <- read.csv("comments.csv", encoding = "UTF-8", stringsAsFactors = FALSE)
+# "@" followed by anything up to the next space, e.g. "@max.muster_1," -> ""
+comments$comment <- trimws(gsub("@\\S+", "", comments$comment))
+comments <- comments[nchar(comments$comment) > 0, ]
+comments$type <- factor(ifelse(comments$reply_to == "", "comment", "reply"))
+
+# Filter replies
+comments <- comments[comments$type == "comment", ]
+
+
+nrow(comments)
+table(comments$type)
+summary(comments$likes)
+```
+
+## 2. Emojis
+
+Emojis carry emotion, which matters for moral outrage, but normal preprocessing deletes them. So each emoji is turned into a word for its emotion, and these words survive the later steps. With so little data, grouping them by emotion works better than keeping 20 different emojis that each appear once.
+
+```{r emojis}
+# ponytail: hand-made map of the emojis in this data; new emojis are simply dropped.
+emoji_map <- c(
+  "😢" = "emojitrauer", "🥺" = "emojitrauer", "😔" = "emojitrauer", "😞" = "emojitrauer",
+  "💔" = "emojitrauer", "🖤" = "emojitrauer", "🕯" = "emojitrauer", "🕊" = "emojitrauer",
+  "🙏" = "emojitrauer", "❤" = "emojitrauer",
+  "😮" = "emojischock", "🙈" = "emojischock",
+  "🤡" = "emojispott", "🙄" = "emojispott", "😂" = "emojispott", "😅" = "emojispott",
+  "🤔" = "emojizweifel", "👏" = "emojiapplaus"
+)
+found <- regmatches(
+  comments$comment,
+  gregexpr(paste(names(emoji_map), collapse = "|"), comments$comment)
+)
+comments$emojis <- sapply(found, function(e) paste(emoji_map[e], collapse = " "))
+
+table(unlist(strsplit(comments$emojis, " ")))
+```
+
+## 3. Lemmatisation
+
+A stemmer only cuts off word endings, which works poorly for German. "gerutscht", "rutscht" and "rutschten" all stayed different words. **udpipe** instead looks up each word's dictionary form (lemma), so all three become "rutschen". It also tags each word's part of speech. We keep only nouns, proper names, verbs and adjectives. That removes most of the conversational filler ("mal", "halt", "schon", "eben") that dominated the topics before.
+
+```{r lemmatise, message = FALSE}
+# downloads the model on the first run only (overwrite = FALSE)
+ud_model <- udpipe_load_model(
+  udpipe_download_model("german-gsd", model_dir = ".", overwrite = FALSE)$file_model
+)
+annotated <- as.data.frame(udpipe_annotate(ud_model,
+  x = comments$comment,
+  doc_id = seq_len(nrow(comments))
+))
+
+# part-of-speech counts: ADV, PRON, DET etc. are what gets dropped
+sort(table(annotated$upos), decreasing = TRUE)
+
+content <- annotated[annotated$upos %in% c("NOUN", "PROPN", "VERB", "ADJ"), ]
+lemmas <- tapply(tolower(content$lemma),
+  factor(content$doc_id, levels = seq_len(nrow(comments))),
+  paste,
+  collapse = " "
+)
+comments$text <- trimws(paste(ifelse(is.na(lemmas), "", lemmas), comments$emojis))
+```
+
+Here is what this does to one comment, before and after:
+
+```{r lemmatise-example}
+comments$comment[2]
+comments$text[2]
+```
+
+## 4. Stopwords and vocabulary
+
+Two kinds of words still carry no information about topics:
+
+- **Frequent verbs and filler** ("sein", "haben", "machen", "mal") that udpipe correctly keeps as verbs and adjectives.
+- **Slide words** ("Rutsche", "Bad", "Wasser"): almost every comment is about the slide, so these words show up in every topic and blur the differences between them.
+
+`textProcessor` removes these plus the standard German stopwords. Stemming is off because the words are already lemmatised.
+
+```{r process}
+custom_stopwords <- c(
+  # frequent verbs and filler
+  "sein", "haben", "werden", "können", "müssen", "sollen", "wollen", "dürfen",
+  "geben", "machen", "gehen", "kommen", "sagen", "sehen", "lassen", "finden",
+  "denken", "glauben", "wissen", "naja", "nen", "grad", "ander", "letzt", "gut",
+  "mal", "wirklich", "ganz", "genau", "tun", "passieren", "los",
+  # slide words that appear everywhere
+)
+processed <- textProcessor(
+  documents       = comments$text,
+  metadata        = comments,
+  language        = "german",
+  stem            = FALSE,
+  customstopwords = custom_stopwords,
+  verbose         = FALSE
+)
+```
+
+`prepDocuments` drops words that occur in only one comment (`lower.thresh = 1`), plus any comment left empty afterwards.
+
+```{r prep}
+out <- prepDocuments(processed$documents, processed$vocab, processed$meta,
+  lower.thresh = 1, verbose = FALSE
+)
+
+c(
+  comments_kept = length(out$documents),
+  comments_removed = length(processed$docs.removed) + length(out$docs.removed),
+  words_kept = length(out$vocab)
+)
+```
+
+The 50 most frequent words that go into the model:
+
+```{r top-words}
+word_counts <- tapply(
+  unlist(lapply(out$documents, function(d) d[2, ])),
+  out$vocab[unlist(lapply(out$documents, function(d) d[1, ]))], sum
+)
+head(sort(word_counts, decreasing = TRUE), 50)
+```
+
+## 5. Choose the number of topics
+
+The model gets two **prevalence covariates**, which turn a plain topic model into a *structural* topic model. Topic shares may then depend on:
+
+- `type`: comment or reply.
+- `log1p(likes)`: likes on a log scale, because a few comments have hundreds of likes and most have none.
+
+`searchK` fits one model per K and reports these quality measures:
+
+- **Held-out likelihood:** higher is better prediction.
+- **Semantic coherence:** higher means the top words appear together more often.
+- **Residuals:** lower is better fit.
+
+With about 250 short comments, more than about 10 topics would leave only a handful of comments per topic. This chunk is slow, so it is cached; the cache is redone when the vocabulary or K changes.
+
+```{r searchk, cache = TRUE, cache.extra = list(out$vocab, out$meta$likes)}
+k_search <- searchK(out$documents, out$vocab,
+  K = 3:15,
+  prevalence = ~ type + log1p(likes), data = out$meta,
+  init.type = "Spectral", verbose = FALSE
+)
+plot(k_search)
+```
+
+## 6. Fit the topic model
+
+The Readme starts with 5 topics. With this preprocessing, K = 7 has the highest semantic coherence *and* exclusivity of K = 4 to 7, and its topics are the easiest to read, so it is used here. Try 5 or 6 by changing `K`. `"Spectral"` initialisation is deterministic, so the same data always gives the same topics.
+
+```{r fit}
+K <- 12
+model <- stm(
+  documents  = out$documents,
+  vocab      = out$vocab,
+  K          = K,
+  prevalence = ~ type + log1p(likes),
+  data       = out$meta,
+  init.type  = "Spectral",
+  verbose    = FALSE
+)
+model
+```
+
+## 7. Inspect the topics
+
+Top words per topic. **FREX** words are frequent *and* exclusive to a topic, so they are usually more useful for naming a topic than the plain probability ranking.
+
+```{r labels}
+labelTopics(model, n = 10)
+```
+
+How big is each topic overall?
+
+```{r summary-plot, fig.width = 9, fig.height = 6}
+# average share of each topic over all comments,
+# labelled with its top 3 FREX words
+shares <- colMeans(model$theta)
+frex <- apply(labelTopics(model, n = 3)$frex, 1, paste, collapse = ", ")
+# largest topic first, drawn clockwise from 12 o'clock
+by_size <- order(shares, decreasing = TRUE)
+# one fixed colour per topic number, reused in the effect plots below
+topic_colors <- character(K)
+topic_colors[by_size] <- wes_palette("Zissou1", K, type = "continuous")
+# darken topics 2, 3, 5 (mix 40% black), brighten 1, 4 (mix 15% white)
+topic_colors[c(2, 3, 5)] <- adjustcolor(topic_colors[c(2, 3, 5)],
+  red.f = 0.6, green.f = 0.6, blue.f = 0.6
+)
+topic_colors[c(1, 4)] <- adjustcolor(topic_colors[c(1, 4)],
+  red.f = 0.85, green.f = 0.85, blue.f = 0.85, offset = c(0.15, 0.15, 0.15, 0)
+)
+pie(shares[by_size],
+  labels = sprintf(
+    "Topic %d: %s\n%.0f%%", by_size, frex[by_size],
+    100 * shares[by_size]
+  ),
+  col = topic_colors[by_size],
+  border = "white", cex = 0.8, clockwise = TRUE, main = "Topic shares"
+)
+```
+
+The most typical comments per topic. Read these to give the topics names.
+
+```{r thoughts}
+thoughts <- findThoughts(model, texts = out$meta$comment, n = 4)
+for (k in c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)) {
+  cat("\n===== Topic", k, "=====\n")
+  cat(paste("-", thoughts$docs[[k]]), sep = "\n")
+}
+```
+
+Quality per topic. The best topics sit top right: their words appear together (coherence) and do not appear in other topics (exclusivity).
+
+```{r quality, fig.width = 9, fig.height = 6}
+# same measures as stm's topicQuality(), drawn by hand so the labels stay
+# inside the plot and use the topic colours from the pie chart
+coherence <- semanticCoherence(model, out$documents)
+exclusive <- exclusivity(model)
+pad <- function(v, f) range(v) + c(-1, 1) * f * diff(range(v)) # extra room
+# labels point towards the middle, so they never run off the edge
+side <- ifelse(coherence < mean(range(coherence)), 4, 2)
+
+plot(coherence, exclusive,
+  xlim = pad(coherence, 0.15), ylim = pad(exclusive, 0.1),
+  pch = 19, cex = 2.5, col = topic_colors,
+  xlab = "Semantic coherence", ylab = "Exclusivity",
+  main = "Topic quality", font.lab = 2
+)
+text(coherence, exclusive,
+  labels = paste("Topic", seq_len(K)),
+  pos = side, offset = 1, font = 2, cex = 1, col = topic_colors
+)
+```
+
+## 8. Who talks about what?
+
+`estimateEffect` regresses each topic's share on the covariates. Positive estimates mean the topic is more common in replies, or in comments with more likes.
+
+```{r effects}
+effects <- estimateEffect(1:K ~ type + log1p(likes), model, metadata = out$meta)
+summary(effects)
+```
+
+The two plots below use the same colour per topic as the pie chart. stm's own plot cannot colour topics individually, so stm only computes the estimates (`omit.plot = TRUE`) and the plots are drawn by hand.
+
+**Replies:** how much larger a topic's share is in replies than in top-level comments. Dots right of the dashed line mean the topic is more typical for replies. If the 95% interval crosses the line, the difference may be chance.
+
+```{r effects-type, fig.width = 9, fig.height = 5}
+diff_type <- plot(effects,
+  covariate = "type", method = "difference",
+  cov.value1 = "reply", cov.value2 = "comment",
+  model = model, omit.plot = TRUE
+)
+est <- unlist(diff_type$means)
+ci <- do.call(rbind, diff_type$cis)
+rows <- rev(by_size) # largest topic on top, same order as the pie
+y <- seq_len(K)
+
+par(mar = c(5, 17, 3, 1))
+plot(est[rows], y,
+  type = "n", xlim = range(c(ci, 0)), yaxt = "n", ylab = "",
+  xlab = "Change in topic share (reply minus top-level comment)",
+  main = "Which topics are more typical for replies?"
+)
+abline(v = 0, lty = 2, col = "grey40")
+segments(ci[rows, 1], y, ci[rows, 2], y, col = topic_colors[rows], lwd = 4)
+points(est[rows], y, pch = 19, cex = 1.8, col = topic_colors[rows])
+axis(2,
+  at = y, labels = sprintf("Topic %d: %s", rows, frex[rows]),
+  las = 1, cex.axis = 0.8
+)
+```
+
+**Likes:** the expected share of each topic depending on the number of likes a comment has, with its 95% interval as the shaded band. A rising line means the topic gets more likes. Likes are very skewed (most comments have 0–5, a few have hundreds), so the x-axis is logarithmic. The grey ticks at the bottom show the actual comments. All panels share one y-axis, so they can be compared.
+
+```{r effects-likes, fig.width = 10, fig.height = 6}
+# npoints = 1000: a fine grid, so the curve is smooth at the low end
+likes_eff <- plot(effects,
+  covariate = "likes", method = "continuous",
+  model = model, npoints = 1000, omit.plot = TRUE
+)
+x <- log1p(likes_eff$x)
+ticks <- c(0, 1, 10, 100, 1000)
+
+par(mfrow = c(2, ceiling(K / 2)), mar = c(4, 4, 3, 1))
+for (k in by_size) {
+  plot(x, likes_eff$means[[k]],
+    type = "n", ylim = range(unlist(likes_eff$ci)), xaxt = "n",
+    xlab = "likes", ylab = "topic share", cex.main = 0.9,
+    main = sprintf("Topic %d: %s", k, frex[k])
+  )
+  polygon(c(x, rev(x)), c(likes_eff$ci[[k]][1, ], rev(likes_eff$ci[[k]][2, ])),
+    col = adjustcolor(topic_colors[k], alpha.f = 0.3), border = NA
+  )
+  lines(x, likes_eff$means[[k]], col = topic_colors[k], lwd = 2)
+  axis(1, at = log1p(ticks), labels = ticks)
+  rug(log1p(out$meta$likes), col = "grey60")
+}
+```
+
+## 9. Stability check
+
+Spectral initialisation always gives the same result, but that alone does not make the topics robust. `selectModel` fits 20 models from random starts and keeps the 4 with the highest likelihood. The plot shows each kept model's topics as small dots and the model's average as a large number. If the averages sit close to each other and to the spectral model, the overall quality does not depend on the start. The plot compares only quality scores, not content: whether the random-start models find the *same* topics has to be checked with their top words, e.g. `labelTopics(stability$runout[[1]])`. This chunk is slow, so it is cached; the cache is redone when the vocabulary or K changes.
+
+```{r stability, cache = TRUE, cache.extra = list(out$vocab, out$meta$likes, K)}
+stability <- selectModel(out$documents, out$vocab,
+  K = K,
+  prevalence = ~ type + log1p(likes), data = out$meta,
+  runs = 20, verbose = FALSE
+)
+plotModels(stability, main = "Coherence vs. exclusivity of random-start models")
+```
+
+## 10. Comments by dominant topic
+
+`theta` holds the share of each topic in each comment. The dominant topic is the one with the largest share. Here is the theta matrix for the first comments:
+
+```{r theta}
+head(round(model$theta, 3))
+```
+
+The ready-to-go list: every comment with its dominant topic, sorted by topic and then by how strongly the comment belongs to it. Use it to check by hand which comments break the [ZDF netiquette](https://www.zdf.de/netiquette-114).
+
+```{r final-list}
+final <- data.frame(
+  topic       = apply(model$theta, 1, which.max),
+  topic_share = round(apply(model$theta, 1, max), 3),
+  type        = out$meta$type,
+  likes       = out$meta$likes,
+  name        = out$meta$name,
+  comment     = out$meta$comment
+)
+final <- final[order(final$topic, -final$topic_share), ]
+
+table(final$topic)
+knitr::kable(final, row.names = FALSE)
+```

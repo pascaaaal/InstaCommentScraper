@@ -1,0 +1,20 @@
+# Python / uv
+.venv/
+__pycache__/
+
+# Saved Chrome session of the scraper (contains your Instagram login!)
+.chrome-profile/
+
+# Secrets and editor settings
+.env
+.vscode/
+
+# R / knitted output
+.Rhistory
+.RData
+analysis_cache/
+analysis_files/
+analysis.html
+
+# udpipe language model (downloaded by analysis.Rmd)
+*.udpipe
